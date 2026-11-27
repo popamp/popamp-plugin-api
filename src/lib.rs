@@ -66,6 +66,31 @@
 //! first, and an instance that only describes a file gets nothing more.
 //! A block is interleaved stereo 32-bit float samples, little-endian, at
 //! the stream's `rate`, of any length; an empty one ends the track.
+//!
+//! A `broadcast` plug-in (API 1.2) sends what the player plays to a
+//! server, such as an internet radio station, and exports:
+//!
+//! | Export | Input | Output |
+//! |---|---|---|
+//! | [`calls::API_VERSION`] | none | [`Version`] |
+//! | [`calls::START`] | none | none |
+//! | [`calls::FEED`] | a [`Feed`], raw bytes | none |
+//! | [`calls::TRACK`] | the new track's [`Tags`] | none |
+//! | [`calls::STOP`] | none | none |
+//!
+//! `start` comes when the user turns it on and `stop` when it is turned
+//! off; a `start` that fails shows its error and stays off. Between them
+//! `feed` brings what the player plays, after the equalizer and the `dsp`
+//! plug-ins and before the volume, at the rate of the track: it changes
+//! from track to track. While the player is stopped or paused it brings
+//! silence at the same pace, so the server is never left without data.
+//! `track` comes with every new track. All of these run on a thread of
+//! their own, which the player never waits for.
+//!
+//! It reaches its server through [`host::STREAM_OPEN`] and the other
+//! `stream` functions, at an address the user allowed, and may keep a
+//! little data between runs with [`host::STATE_GET`] and
+//! [`host::STATE_SET`].
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -73,7 +98,7 @@ use std::fmt;
 use std::str::FromStr;
 
 /// The API version this crate describes.
-pub const VERSION: Version = Version { major: 1, minor: 1 };
+pub const VERSION: Version = Version { major: 1, minor: 2 };
 
 /// Names of the functions a plug-in exports.
 pub mod calls {
@@ -88,6 +113,10 @@ pub mod calls {
     pub const OPEN_FILE: &str = "open_file";
     pub const DECODE: &str = "decode";
     pub const SEEK: &str = "seek";
+    pub const START: &str = "start";
+    pub const FEED: &str = "feed";
+    pub const TRACK: &str = "track";
+    pub const STOP: &str = "stop";
 }
 
 /// Names of the functions the player gives plug-ins.
@@ -112,7 +141,30 @@ pub mod host {
     /// plug-ins; for any other, or a file that cannot be read, the call
     /// fails.
     pub const INPUT: &str = "popamp_input";
+    /// A connection to a server the user allowed under the manifest's
+    /// `stream`: [`super::StreamOpen`] in, [`super::Opened`] out. Only for
+    /// `broadcast` plug-ins.
+    pub const STREAM_OPEN: &str = "popamp_stream_open";
+    /// Sends on a connection: the handle as 4 bytes, little-endian, then
+    /// the data, raw; [`super::Sent`] out. It never waits: the player
+    /// keeps up to 2 s of data and takes less when that is full.
+    pub const STREAM_WRITE: &str = "popamp_stream_write";
+    /// What the server sent since the last read: the handle (`u32`) in,
+    /// [`super::Received`] out, at most 64 KiB. It never waits.
+    pub const STREAM_READ: &str = "popamp_stream_read";
+    /// Closes a connection: the handle (`u32`) in, none out.
+    pub const STREAM_CLOSE: &str = "popamp_stream_close";
+    /// What the plug-in kept with [`STATE_SET`]: none in, that JSON out;
+    /// `{}` when it kept nothing.
+    pub const STATE_GET: &str = "popamp_state_get";
+    /// Keeps any JSON value until the next run: the value in, none out. At
+    /// most [`super::STATE_MAX`] bytes; a longer one fails the call and
+    /// what was kept stays.
+    pub const STATE_SET: &str = "popamp_state_set";
 }
+
+/// The most bytes of JSON [`host::STATE_SET`] keeps.
+pub const STATE_MAX: usize = 256 * 1024;
 
 /// Keys of the plug-in configuration the player sets, besides the
 /// plug-in's own settings (keyed as in its manifest).
@@ -387,6 +439,102 @@ pub struct Range {
     pub length: u32,
 }
 
+/// Input of [`calls::FEED`]: blocks of the same length, interleaved
+/// stereo 32-bit float samples.
+///
+/// As bytes: three 32-bit little-endian numbers, the rate, the frames of
+/// each block and a mask of the blocks that follow (bit 0 the music),
+/// then those blocks in the order of their bits, samples little-endian.
+/// A later version may add blocks; the player sends only the blocks a
+/// plug-in's API version knows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Feed {
+    /// Frames per second; it changes from track to track.
+    pub rate: u32,
+    /// What the player plays, or silence while it is stopped or paused.
+    pub music: Vec<f32>,
+}
+
+impl Feed {
+    const MUSIC: u32 = 1;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let frames = (self.music.len() / 2) as u32;
+        let mut out = Vec::with_capacity(12 + self.music.len() * 4);
+        for n in [self.rate, frames, Self::MUSIC] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(bytes_of(&self.music[..frames as usize * 2]));
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Feed, String> {
+        let (head, rest) = bytes.split_at_checked(12).ok_or("a feed is shorter than its header")?;
+        let [rate, frames, mask] = [0, 4, 8].map(|i| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()));
+        if mask & Self::MUSIC == 0 {
+            return Err(format!("a feed without music (blocks {mask:#x})"));
+        }
+        let len = frames as usize * 8;
+        let music = rest.get(..len).ok_or("a feed is shorter than its blocks")?;
+        Ok(Feed { rate, music: samples_of(music) })
+    }
+}
+
+/// Input of [`host::STREAM_OPEN`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamOpen {
+    /// `host:port`, allowed by the user under the manifest's `stream`.
+    pub address: String,
+    /// True for TLS, with the server's certificate checked.
+    #[serde(default)]
+    pub tls: bool,
+}
+
+/// Output of [`host::STREAM_OPEN`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Opened {
+    /// Why there is no connection: the address is not allowed, the server
+    /// does not answer. `handle` is 0 then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub handle: u32,
+}
+
+/// Output of [`host::STREAM_WRITE`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sent {
+    /// Why the connection is gone; it takes nothing more, and is closed
+    /// with [`host::STREAM_CLOSE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// How many bytes were taken, from the start of the data.
+    #[serde(default)]
+    pub taken: u32,
+}
+
+/// Output of [`host::STREAM_READ`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Received {
+    /// Why the connection is gone; what came before is still in `data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Possibly none.
+    #[serde(default)]
+    pub data: Vec<u8>,
+}
+
+/// The input of [`host::STREAM_WRITE`].
+pub fn stream_write_bytes(handle: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = handle.to_le_bytes().to_vec();
+    out.extend_from_slice(data);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,6 +594,31 @@ mod tests {
         assert_eq!(serde_json::from_str::<Stream>(r#"{"rate":8000}"#).unwrap(), Stream { rate: 8000, ..Stream::default() });
         let info = FileInfo { extension: "ape".into(), size: 10 };
         assert_eq!(serde_json::to_string(&info).unwrap(), r#"{"extension":"ape","size":10}"#);
+    }
+
+    #[test]
+    fn a_feed_reads_back_as_written() {
+        let feed = Feed { rate: 44100, music: vec![0.5, -0.5, 0.25, 0.0] };
+        let bytes = feed.to_bytes();
+        assert_eq!(bytes[..12], [68, 172, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(Feed::from_bytes(&bytes).unwrap(), feed);
+        let odd = Feed { rate: 8000, music: vec![1.0, 1.0, 1.0] };
+        assert_eq!(Feed::from_bytes(&odd.to_bytes()).unwrap().music, [1.0, 1.0]);
+        assert!(Feed::from_bytes(&bytes[..10]).is_err());
+        assert!(Feed::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut later = bytes.clone();
+        later[8] = 3;
+        later.extend([0; 16]);
+        assert_eq!(Feed::from_bytes(&later).unwrap(), feed, "a block it does not know is left out");
+    }
+
+    #[test]
+    fn stream_calls_read_as_the_documented_json() {
+        let open: StreamOpen = serde_json::from_str(r#"{"address":"radio.example:8000"}"#).unwrap();
+        assert!(!open.tls);
+        assert_eq!(serde_json::to_string(&Opened { error: None, handle: 3 }).unwrap(), r#"{"handle":3}"#);
+        assert_eq!(serde_json::from_str::<Sent>(r#"{"error":"closed"}"#).unwrap().taken, 0);
+        assert_eq!(stream_write_bytes(2, b"ab"), [2, 0, 0, 0, b'a', b'b']);
     }
 
     #[test]

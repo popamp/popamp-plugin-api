@@ -49,7 +49,7 @@ Popamp loads a plug-in built for the same major version and a minor
 version no newer than its own. A patch release fixes the crate without
 changing the calls.
 
-Version 1.1 added `decoder` plug-ins. Until Popamp 1.0 the API may still
+Version 1.1 added `decoder` plug-ins, 1.2 `broadcast` plug-ins. Until Popamp 1.0 the API may still
 change within a version; depend on `branch = "main"`, and your
 `Cargo.lock` pins the commit.
 
