@@ -163,6 +163,12 @@ pub mod host {
     /// most [`super::STATE_MAX`] bytes; a longer one fails the call and
     /// what was kept stays.
     pub const STATE_SET: &str = "popamp_state_set";
+    /// Ends the station once the call that asks returns: why, as a
+    /// `String`, in; none out. The player shows why to the user. It is not
+    /// a failure, so the plug-in stays on: a server that hangs up or
+    /// refuses the password ends the broadcast this way. Only for
+    /// `broadcast` plug-ins; for any other the call fails.
+    pub const OFF_AIR: &str = "popamp_off_air";
 }
 
 /// The most bytes of JSON [`host::STATE_SET`] keeps.
