@@ -143,11 +143,13 @@ pub mod host {
     pub const INPUT: &str = "popamp_input";
     /// A connection to a server the user allowed under the manifest's
     /// `stream`: [`super::StreamOpen`] in, [`super::Opened`] out. Only for
-    /// `broadcast` plug-ins.
+    /// `broadcast` plug-ins. It answers at once and connects in the
+    /// background: writes are kept meanwhile, and a server that cannot be
+    /// reached comes as the error of a later write or read.
     pub const STREAM_OPEN: &str = "popamp_stream_open";
     /// Sends on a connection: the handle as 4 bytes, little-endian, then
     /// the data, raw; [`super::Sent`] out. It never waits: the player
-    /// keeps up to 2 s of data and takes less when that is full.
+    /// keeps up to 96 KiB (2 s at 384 kbps) and takes less when that is full.
     pub const STREAM_WRITE: &str = "popamp_stream_write";
     /// What the server sent since the last read: the handle (`u32`) in,
     /// [`super::Received`] out, at most 64 KiB. It never waits.
