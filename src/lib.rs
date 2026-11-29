@@ -196,15 +196,17 @@ pub mod host {
     /// refuses the password ends the broadcast this way. Only for
     /// `broadcast` plug-ins; for any other the call fails.
     pub const OFF_AIR: &str = "popamp_off_air";
-    /// Sets what the plug-in shows: [`super::Publish`] in, none out. Kept
-    /// until the handler returns and shown then; a later publish in the
-    /// same call overrides an earlier one word by word. A text longer than
-    /// [`super::TEXT_MAX`] characters, more than [`super::LINES_MAX`]
-    /// lines or a value outside 0.0 to 1.0 fails the call, and nothing of
-    /// it is kept. Only during a handler of a plug-in with events.
+    /// Sets what the plug-in shows: [`super::Publish`] in,
+    /// [`super::Done`] out. Kept until the handler returns and shown then;
+    /// a later publish in the same call overrides an earlier one word by
+    /// word. A text longer than [`super::TEXT_MAX`] characters, more than
+    /// [`super::LINES_MAX`] lines or a value outside 0.0 to 1.0 is refused
+    /// whole, saying which, and the plug-in may go on. Only during a
+    /// handler of a panel plug-in.
     pub const PUBLISH: &str = "popamp_publish";
-    /// Sets a timer: [`super::SetTimer`] in, none out. A timer with the
-    /// same id is replaced. At least [`super::TIMER_MIN_MS`].
+    /// Sets a timer: [`super::SetTimer`] in, [`super::Done`] out. A timer
+    /// with the same id is replaced. At least [`super::TIMER_MIN_MS`], and
+    /// only for a plug-in that exports [`super::calls::ON_TIMER`].
     pub const TIMER: &str = "popamp_timer";
     /// Cancels a timer: [`super::Timer`] in, none out; no timer, no harm.
     pub const CANCEL_TIMER: &str = "popamp_cancel_timer";
@@ -548,6 +550,15 @@ pub struct Opened {
     pub error: Option<String>,
     #[serde(default)]
     pub handle: u32,
+}
+
+/// Output of [`host::PUBLISH`] and [`host::TIMER`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Done {
+    /// Why nothing was done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Output of [`host::STREAM_WRITE`].
