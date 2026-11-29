@@ -208,7 +208,8 @@ pub mod host {
     /// with the same id is replaced. At least [`super::TIMER_MIN_MS`], and
     /// only for a plug-in that exports [`super::calls::ON_TIMER`].
     pub const TIMER: &str = "popamp_timer";
-    /// Cancels a timer: [`super::Timer`] in, none out; no timer, no harm.
+    /// Cancels a timer: [`super::Timer`] in, [`super::Done`] out; no
+    /// timer, no harm.
     pub const CANCEL_TIMER: &str = "popamp_cancel_timer";
 }
 
@@ -552,7 +553,7 @@ pub struct Opened {
     pub handle: u32,
 }
 
-/// Output of [`host::PUBLISH`] and [`host::TIMER`].
+/// Output of [`host::PUBLISH`], [`host::TIMER`] and [`host::CANCEL_TIMER`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Done {
