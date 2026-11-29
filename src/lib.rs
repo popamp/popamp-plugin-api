@@ -105,6 +105,7 @@
 //! | [`calls::ON_STATE`] | [`StateChange`] | play, pause, stop |
 //! | [`calls::ON_SEEK`] | [`Seek`] | the user moved the position |
 //! | [`calls::ON_TIMER`] | [`Timer`] | a timer it set with [`host::TIMER`] ran out |
+//! | [`calls::ON_COMMAND`] | [`PanelCommand`] | a button of its panel bound to `plugin:<command>` was pressed |
 //!
 //! None of them answers anything. They run one at a time on a thread of
 //! the plug-in's own, and a plug-in keeps what it needs in its own memory
@@ -144,6 +145,7 @@ pub mod calls {
     pub const ON_STATE: &str = "on_state";
     pub const ON_SEEK: &str = "on_seek";
     pub const ON_TIMER: &str = "on_timer";
+    pub const ON_COMMAND: &str = "on_command";
 }
 
 /// Names of the functions the player gives plug-ins.
@@ -657,6 +659,13 @@ pub struct Seek {
     pub ms: u64,
 }
 
+/// For [`calls::ON_COMMAND`]: one of the commands of the panel's `[words]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelCommand {
+    pub command: String,
+}
+
 /// A timer by its id: what [`calls::ON_TIMER`] gets and
 /// [`host::CANCEL_TIMER`] takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -878,6 +887,8 @@ mod tests {
         assert!(!serde_json::to_string(&t).unwrap().contains("location"), "no location unless the plug-in may read files");
         assert_eq!(serde_json::to_string(&StateChange { state: PlayState::Paused }).unwrap(), r#"{"state":"paused"}"#);
         assert_eq!(serde_json::to_string(&Seek { ms: 61000 }).unwrap(), r#"{"ms":61000}"#);
+        let reload: PanelCommand = serde_json::from_str(r#"{"command":"reload"}"#).unwrap();
+        assert_eq!(reload, PanelCommand { command: "reload".into() });
         let listen: Vec<Event> = serde_json::from_str(r#"["track","seek"]"#).unwrap();
         assert_eq!(listen.iter().map(|e| e.export()).collect::<Vec<_>>(), ["on_track", "on_seek"]);
     }
