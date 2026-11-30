@@ -91,6 +91,29 @@
 //! `stream` functions, at an address the user allowed, and may keep a
 //! little data between runs with [`host::STATE_GET`] and
 //! [`host::STATE_SET`].
+//!
+//! A `panel` plug-in (API 1.3) listens to what the player does and shows
+//! what it found in a panel the player draws. It names the events it
+//! wants in its manifest (`[events] listen`, see [`Event`]), and exports
+//! a handler for each, plus `on_load` and `on_timer` if it wants them:
+//!
+//! | Export | Input | When |
+//! |---|---|---|
+//! | [`calls::API_VERSION`] | none | [`Version`] |
+//! | [`calls::ON_LOAD`] | none | once, after it is turned on or its settings change |
+//! | [`calls::ON_TRACK`] | [`NowPlaying`] | a new track is heard, and once on load if one plays |
+//! | [`calls::ON_STATE`] | [`StateChange`] | play, pause, stop |
+//! | [`calls::ON_SEEK`] | [`Seek`] | the user moved the position |
+//! | [`calls::ON_TIMER`] | [`Timer`] | a timer it set with [`host::TIMER`] ran out |
+//! | [`calls::ON_COMMAND`] | [`PanelCommand`] | a button of its panel bound to `plugin:<command>` was pressed |
+//!
+//! None of them answers anything. They run one at a time on a thread of
+//! the plug-in's own, and a plug-in keeps what it needs in its own memory
+//! between them. Of each kind only the newest waits: three skips in a row
+//! bring one `on_track`, for the last track. What a handler shows goes
+//! out with [`host::PUBLISH`] and is shown when it returns, unless the
+//! track changed meanwhile: then it is dropped, so a slow site never puts
+//! the last song's words over this one's.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -98,7 +121,7 @@ use std::fmt;
 use std::str::FromStr;
 
 /// The API version this crate describes.
-pub const VERSION: Version = Version { major: 1, minor: 2 };
+pub const VERSION: Version = Version { major: 1, minor: 3 };
 
 /// Names of the functions a plug-in exports.
 pub mod calls {
@@ -117,6 +140,12 @@ pub mod calls {
     pub const FEED: &str = "feed";
     pub const TRACK: &str = "track";
     pub const STOP: &str = "stop";
+    pub const ON_LOAD: &str = "on_load";
+    pub const ON_TRACK: &str = "on_track";
+    pub const ON_STATE: &str = "on_state";
+    pub const ON_SEEK: &str = "on_seek";
+    pub const ON_TIMER: &str = "on_timer";
+    pub const ON_COMMAND: &str = "on_command";
 }
 
 /// Names of the functions the player gives plug-ins.
@@ -169,6 +198,21 @@ pub mod host {
     /// refuses the password ends the broadcast this way. Only for
     /// `broadcast` plug-ins; for any other the call fails.
     pub const OFF_AIR: &str = "popamp_off_air";
+    /// Sets what the plug-in shows: [`super::Publish`] in,
+    /// [`super::Done`] out. Kept until the handler returns and shown then;
+    /// a later publish in the same call overrides an earlier one word by
+    /// word. A text longer than [`super::TEXT_MAX`] characters, more than
+    /// [`super::LINES_MAX`] lines or a value outside 0.0 to 1.0 is refused
+    /// whole, saying which, and the plug-in may go on. Only during a
+    /// handler of a panel plug-in.
+    pub const PUBLISH: &str = "popamp_publish";
+    /// Sets a timer: [`super::SetTimer`] in, [`super::Done`] out. A timer
+    /// with the same id is replaced. At least [`super::TIMER_MIN_MS`], and
+    /// only for a plug-in that exports [`super::calls::ON_TIMER`].
+    pub const TIMER: &str = "popamp_timer";
+    /// Cancels a timer: [`super::Timer`] in, [`super::Done`] out; no
+    /// timer, no harm.
+    pub const CANCEL_TIMER: &str = "popamp_cancel_timer";
 }
 
 /// The most bytes of JSON [`host::STATE_SET`] keeps.
@@ -511,6 +555,15 @@ pub struct Opened {
     pub handle: u32,
 }
 
+/// Output of [`host::PUBLISH`], [`host::TIMER`] and [`host::CANCEL_TIMER`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Done {
+    /// Why nothing was done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Output of [`host::STREAM_WRITE`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -541,6 +594,194 @@ pub fn stream_write_bytes(handle: u32, data: &[u8]) -> Vec<u8> {
     let mut out = handle.to_le_bytes().to_vec();
     out.extend_from_slice(data);
     out
+}
+
+/// What a plug-in may listen to, as its manifest names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Event {
+    Track,
+    State,
+    Seek,
+}
+
+impl Event {
+    /// The export the player calls for it.
+    pub fn export(self) -> &'static str {
+        match self {
+            Event::Track => calls::ON_TRACK,
+            Event::State => calls::ON_STATE,
+            Event::Seek => calls::ON_SEEK,
+        }
+    }
+}
+
+/// The track that is heard now, for [`calls::ON_TRACK`]. It has the tags
+/// and not where the track is: only a plug-in that may read files learns
+/// its `location`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NowPlaying {
+    /// A new number for every track heard, also when one is played again.
+    pub id: u64,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub length_ms: Option<u64>,
+    /// True for a radio station and the like, which has no end.
+    pub stream: bool,
+    /// What the station says it plays; an `on_track` comes each time it
+    /// changes.
+    pub stream_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayState {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+/// For [`calls::ON_STATE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateChange {
+    pub state: PlayState,
+}
+
+/// For [`calls::ON_SEEK`]: the position the user moved to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Seek {
+    pub ms: u64,
+}
+
+/// For [`calls::ON_COMMAND`]: one of the commands of the panel's `[words]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelCommand {
+    pub command: String,
+}
+
+/// A timer by its id: what [`calls::ON_TIMER`] gets and
+/// [`host::CANCEL_TIMER`] takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timer {
+    pub id: String,
+}
+
+/// For [`host::TIMER`]: `{"id": "fade", "after_ms": 500}` runs out once,
+/// `{"id": "poll", "every_ms": 60000}` again and again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTimer {
+    pub id: String,
+    #[serde(flatten)]
+    pub when: When,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum When {
+    #[serde(rename = "after_ms")]
+    After(u64),
+    #[serde(rename = "every_ms")]
+    Every(u64),
+}
+
+/// The shortest a timer may be.
+pub const TIMER_MIN_MS: u64 = 100;
+/// The most characters of a published text or line.
+pub const TEXT_MAX: usize = 1000;
+/// The most lines published under one word.
+pub const LINES_MAX: usize = 5000;
+
+/// What a plug-in shows, by the words its panel binds to; see
+/// [`host::PUBLISH`]. A word left out keeps what it showed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Publish {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub texts: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub flags: BTreeMap<String, bool>,
+    /// From 0.0 to 1.0.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, f32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub lines: BTreeMap<String, Vec<Line>>,
+}
+
+impl Publish {
+    pub fn text(mut self, word: &str, text: &str) -> Publish {
+        self.texts.insert(word.into(), text.into());
+        self
+    }
+
+    pub fn flag(mut self, word: &str, on: bool) -> Publish {
+        self.flags.insert(word.into(), on);
+        self
+    }
+
+    pub fn value(mut self, word: &str, value: f32) -> Publish {
+        self.values.insert(word.into(), value);
+        self
+    }
+
+    pub fn lines(mut self, word: &str, lines: Vec<Line>) -> Publish {
+        self.lines.insert(word.into(), lines);
+        self
+    }
+
+    /// Puts `later` over this, word by word.
+    pub fn merge(&mut self, later: Publish) {
+        self.texts.extend(later.texts);
+        self.flags.extend(later.flags);
+        self.values.extend(later.values);
+        self.lines.extend(later.lines);
+    }
+
+    /// What is wrong with it, by the limits of [`host::PUBLISH`].
+    pub fn check(&self) -> Result<(), String> {
+        let long = |t: &str| t.chars().count() > TEXT_MAX;
+        if let Some(word) = self.texts.iter().find(|(_, t)| long(t) || t.contains('\n')).map(|(w, _)| w) {
+            return Err(format!("text {word:?} is not one line of at most {TEXT_MAX} characters"));
+        }
+        if let Some(word) = self.values.iter().find(|(_, v)| !(0.0..=1.0).contains(*v)).map(|(w, _)| w) {
+            return Err(format!("value {word:?} is not from 0.0 to 1.0"));
+        }
+        for (word, lines) in &self.lines {
+            if lines.len() > LINES_MAX {
+                return Err(format!("lines {word:?} are more than {LINES_MAX}"));
+            }
+            if lines.iter().any(|l| long(&l.text) || l.text.contains('\n')) {
+                return Err(format!("a line of {word:?} is not one line of at most {TEXT_MAX} characters"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A line of text; with `at_ms`, lit from then until the next line's time.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Line {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    /// When each word is sung, for karaoke: the lit part grows word by word.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<WordTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordTime {
+    pub at_ms: u64,
+    /// In characters.
+    pub len: u32,
 }
 
 #[cfg(test)]
@@ -634,5 +875,48 @@ mod tests {
         let t = Track { location: "x".into(), ..Default::default() };
         assert_eq!(serde_json::to_string(&Some(vec![t])).unwrap(), r#"[{"location":"x"}]"#);
         assert_eq!(serde_json::from_str::<Option<Vec<Track>>>("null").unwrap(), None);
+    }
+
+    #[test]
+    fn events_read_as_the_documented_json() {
+        let t: NowPlaying = serde_json::from_str(
+            r#"{"id":42,"title":"Song","artist":"Band","album":"Album","length_ms":215000,"stream":false,"stream_title":null}"#,
+        )
+        .unwrap();
+        assert_eq!((t.id, t.artist.as_deref(), t.location.as_deref()), (42, Some("Band"), None));
+        assert!(!serde_json::to_string(&t).unwrap().contains("location"), "no location unless the plug-in may read files");
+        assert_eq!(serde_json::to_string(&StateChange { state: PlayState::Paused }).unwrap(), r#"{"state":"paused"}"#);
+        assert_eq!(serde_json::to_string(&Seek { ms: 61000 }).unwrap(), r#"{"ms":61000}"#);
+        let reload: PanelCommand = serde_json::from_str(r#"{"command":"reload"}"#).unwrap();
+        assert_eq!(reload, PanelCommand { command: "reload".into() });
+        let listen: Vec<Event> = serde_json::from_str(r#"["track","seek"]"#).unwrap();
+        assert_eq!(listen.iter().map(|e| e.export()).collect::<Vec<_>>(), ["on_track", "on_seek"]);
+    }
+
+    #[test]
+    fn a_timer_runs_out_once_or_again_and_again() {
+        let once: SetTimer = serde_json::from_str(r#"{"id":"fade","after_ms":500}"#).unwrap();
+        assert_eq!(once.when, When::After(500));
+        let again: SetTimer = serde_json::from_str(r#"{"id":"poll","every_ms":60000}"#).unwrap();
+        assert_eq!(again.when, When::Every(60000));
+        assert!(serde_json::from_str::<SetTimer>(r#"{"id":"x"}"#).is_err());
+        assert_eq!(serde_json::to_string(&once).unwrap(), r#"{"id":"fade","after_ms":500}"#);
+    }
+
+    #[test]
+    fn a_publish_reads_as_the_documented_json_and_keeps_to_its_limits() {
+        let p: Publish = serde_json::from_str(
+            r#"{"texts":{"status":""},"lines":{"lyrics":[{"text":"First line","at_ms":12000},{"text":"Second","at_ms":15500,"words":[{"at_ms":15500,"len":6}]},{"text":""}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(p.lines["lyrics"][1].words, [WordTime { at_ms: 15500, len: 6 }]);
+        assert_eq!(p.check(), Ok(()));
+        assert!(Publish::default().value("v", 1.5).check().unwrap_err().contains("\"v\""));
+        assert!(Publish::default().text("t", "a\nb").check().is_err());
+        assert!(Publish::default().text("t", &"é".repeat(TEXT_MAX)).check().is_ok(), "characters, not bytes");
+        assert!(Publish::default().lines("l", vec![Line::default(); LINES_MAX + 1]).check().is_err());
+        let mut first = Publish::default().text("a", "1").text("b", "1");
+        first.merge(Publish::default().text("b", "2"));
+        assert_eq!(first, Publish::default().text("a", "1").text("b", "2"));
     }
 }
