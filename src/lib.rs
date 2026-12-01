@@ -114,6 +114,14 @@
 //! out with [`host::PUBLISH`] and is shown when it returns, unless the
 //! track changed meanwhile: then it is dropped, so a slow site never puts
 //! the last song's words over this one's.
+//!
+//! A panel plug-in that names `beside = ["lrc"]` among its permissions
+//! may keep what it found in a file beside the track, named after it
+//! (`Song.lrc` beside `Song.flac`), so it need not search for it again:
+//! [`host::BESIDE_READ`] reads that file and [`host::BESIDE_WRITE`]
+//! writes it. Only the kinds of [`BESIDE_KINDS`] may be written, only for
+//! a track that is a local file, and only for the track the plug-in heard
+//! last: a slow site never writes the last song's words beside this one.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -213,6 +221,14 @@ pub mod host {
     /// Cancels a timer: [`super::Timer`] in, [`super::Done`] out; no
     /// timer, no harm.
     pub const CANCEL_TIMER: &str = "popamp_cancel_timer";
+    /// The file of a kind beside a track: [`super::Beside`] in,
+    /// [`super::BesideText`] out, with no text when there is none. Only
+    /// for a panel plug-in whose manifest names that kind under `beside`.
+    pub const BESIDE_READ: &str = "popamp_beside_read";
+    /// Writes the file of a kind beside a track, in place of what it held:
+    /// [`super::BesideWrite`] in, [`super::Done`] out. At most
+    /// [`super::BESIDE_MAX`] bytes, and only by the rules of `BESIDE_READ`.
+    pub const BESIDE_WRITE: &str = "popamp_beside_write";
 }
 
 /// The most bytes of JSON [`host::STATE_SET`] keeps.
@@ -555,7 +571,8 @@ pub struct Opened {
     pub handle: u32,
 }
 
-/// Output of [`host::PUBLISH`], [`host::TIMER`] and [`host::CANCEL_TIMER`].
+/// Output of [`host::PUBLISH`], [`host::TIMER`], [`host::CANCEL_TIMER`]
+/// and [`host::BESIDE_WRITE`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Done {
@@ -697,6 +714,43 @@ pub const TIMER_MIN_MS: u64 = 100;
 pub const TEXT_MAX: usize = 1000;
 /// The most lines published under one word.
 pub const LINES_MAX: usize = 5000;
+
+/// The kinds of file a plug-in may keep beside a track, by their
+/// extension: lyrics.
+pub const BESIDE_KINDS: &[&str] = &["lrc"];
+/// The most bytes of a file beside a track that is read or written.
+pub const BESIDE_MAX: usize = 1 << 20;
+
+/// For [`host::BESIDE_READ`]: the file of kind `ext` beside track `track`,
+/// the [`NowPlaying::id`] it was heard as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Beside {
+    pub track: u64,
+    pub ext: String,
+}
+
+/// Output of [`host::BESIDE_READ`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BesideText {
+    /// What the file holds; none when there is no such file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Why it could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// For [`host::BESIDE_WRITE`]: what the file of kind `ext` beside track
+/// `track` is to hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BesideWrite {
+    pub track: u64,
+    pub ext: String,
+    pub text: String,
+}
 
 /// What a plug-in shows, by the words its panel binds to; see
 /// [`host::PUBLISH`]. A word left out keeps what it showed.
@@ -891,6 +945,17 @@ mod tests {
         assert_eq!(reload, PanelCommand { command: "reload".into() });
         let listen: Vec<Event> = serde_json::from_str(r#"["track","seek"]"#).unwrap();
         assert_eq!(listen.iter().map(|e| e.export()).collect::<Vec<_>>(), ["on_track", "on_seek"]);
+    }
+
+    #[test]
+    fn files_beside_a_track_read_as_the_documented_json() {
+        let ask: Beside = serde_json::from_str(r#"{"track":42,"ext":"lrc"}"#).unwrap();
+        assert_eq!(ask, Beside { track: 42, ext: "lrc".into() });
+        let none: BesideText = serde_json::from_str("{}").unwrap();
+        assert_eq!(none, BesideText::default());
+        let write: BesideWrite = serde_json::from_str(r#"{"track":42,"ext":"lrc","text":"[00:01.00]Hi"}"#).unwrap();
+        assert_eq!(write.text, "[00:01.00]Hi");
+        assert!(BESIDE_KINDS.contains(&"lrc"));
     }
 
     #[test]
