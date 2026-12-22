@@ -463,6 +463,13 @@ pub enum Play {
     },
 }
 
+impl Play {
+    /// A stream at `url`, asked for with no headers of the plug-in's.
+    pub fn http(url: impl Into<String>) -> Play {
+        Play::Http { url: url.into(), headers: BTreeMap::new() }
+    }
+}
+
 /// Input of [`host::EXEC`]. Standard input is closed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -973,7 +980,7 @@ mod tests {
             }
         );
         let http: Play = serde_json::from_str(r#"{"kind":"http","url":"http://a/b"}"#).unwrap();
-        assert_eq!(http, Play::Http { url: "http://a/b".into(), headers: BTreeMap::new() });
+        assert_eq!(http, Play::http("http://a/b"));
         assert!(serde_json::from_str::<Play>(r#"{"kind":"http","url":"u","extra":1}"#).is_err());
     }
 
