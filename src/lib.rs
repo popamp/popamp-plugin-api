@@ -12,11 +12,29 @@
 //! |---|---|---|
 //! | [`calls::API_VERSION`] | none | [`Version`] |
 //! | [`calls::EXPAND`] | a location (`String`) | `Option<Vec<Track>>`; `None` when it is one track |
-//! | [`calls::DESCRIBE`] | a location | `Option<Tags>`; `None` when it has none to give |
+//! | [`calls::DESCRIBE`] | a location | `Option<TrackMeta>`; `None` when it has none to give |
 //! | [`calls::OPEN`] | a location | [`Play`] |
 //!
 //! Which locations a source takes is written in its manifest, so the
-//! player can tell without calling it.
+//! player can tell without calling it; a source always takes the
+//! locations that start with its id and a colon (`radio:jazz/96064`).
+//!
+//! A source with a `[library]` table in its manifest (API 2.0) is a
+//! catalog: an entry of its own in the library's tree, like the folders,
+//! which also exports:
+//!
+//! | Export | Input | Output |
+//! |---|---|---|
+//! | [`calls::BROWSE`] | [`Browse`] | [`Contents`] |
+//!
+//! `browse` of the empty node is the top of the catalog. Its contents are
+//! folders and tracks; a folder whose `contents` are there is already
+//! opened, so a catalog can give its whole tree in one answer (it is
+//! asked to, with `whole`, when the user ticked that), and otherwise
+//! gives one level and is asked for a folder's when the user opens it.
+//! Long contents come in parts: `more` names where the next part
+//! starts, and comes back in the next `browse` of the same node. Its
+//! tracks play through `open`, like any of the source's.
 //!
 //! A `dsp` plug-in changes the decoded sound, block by block, and exports:
 //!
@@ -75,7 +93,7 @@
 //! | [`calls::API_VERSION`] | none | [`Version`] |
 //! | [`calls::START`] | none | none |
 //! | [`calls::FEED`] | a [`Feed`], raw bytes | none |
-//! | [`calls::TRACK`] | the new track's [`Tags`] | none |
+//! | [`calls::TRACK`] | the new track's [`TrackMeta`] | none |
 //! | [`calls::STOP`] | none | none |
 //!
 //! `start` comes when the user turns it on and `stop` when it is turned
@@ -129,7 +147,7 @@ use std::fmt;
 use std::str::FromStr;
 
 /// The API version this crate describes.
-pub const VERSION: Version = Version { major: 1, minor: 3 };
+pub const VERSION: Version = Version { major: 2, minor: 0 };
 
 /// Names of the functions a plug-in exports.
 pub mod calls {
@@ -137,6 +155,7 @@ pub mod calls {
     pub const EXPAND: &str = "expand";
     pub const DESCRIBE: &str = "describe";
     pub const OPEN: &str = "open";
+    pub const BROWSE: &str = "browse";
     pub const RESET: &str = "reset";
     pub const PROCESS: &str = "process";
     pub const SCENE: &str = "scene";
@@ -302,43 +321,116 @@ pub fn bytes_of(samples: &[f32]) -> Vec<u8> {
     samples.iter().flat_map(|s| s.to_le_bytes()).collect()
 }
 
-/// One track of a list.
+/// One track: where it is, and its tags. As a line of the library file,
+/// and as `expand` and a catalog's `browse` give tracks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Track {
     pub location: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub length_ms: Option<u64>,
+    #[serde(flatten)]
+    pub meta: TrackMeta,
 }
 
-/// Tags of a track; every field may be missing.
+/// A track's tags and what reading it measured. Saved under the names
+/// Vorbis comments and MusicBrainz Picard give them (`albumartist`,
+/// `tracknumber`, `date`...), plus a few of Popamp's own (`length_ms`,
+/// `bitrate` in kbit/s); a value that is not there is not written. Any
+/// other key, such as one a plug-in sends, is kept in `extra` as it came.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Tags {
+#[serde(default)]
+pub struct TrackMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "albumartist", skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    #[serde(rename = "date", skip_serializing_if = "Option::is_none")]
     pub year: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub genre: Option<String>,
+    /// `3` or `3/12`.
+    #[serde(rename = "tracknumber", skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
+    /// `1` or `1/2`.
+    #[serde(rename = "discnumber", skip_serializing_if = "Option::is_none")]
+    pub disc: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub composer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub length_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "bitrate", skip_serializing_if = "Option::is_none")]
     pub bitrate_kbps: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "samplerate", skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaygain_track_gain: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaygain_album_gain: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaygain_track_peak: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaygain_album_peak: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bpm: Option<String>,
+    #[serde(rename = "originaldate", skip_serializing_if = "Option::is_none")]
+    pub original_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grouping: Option<String>,
+    #[serde(rename = "musicbrainz_trackid", skip_serializing_if = "Option::is_none")]
+    pub musicbrainz_track_id: Option<String>,
+    #[serde(rename = "bitspersample", skip_serializing_if = "Option::is_none")]
+    pub bits_per_sample: Option<u32>,
+    /// Every other key, as it came.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Input of [`calls::BROWSE`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Browse {
+    /// The folder's `id`; empty for the top of the catalog.
+    pub node: String,
+    /// The whole tree under it, every folder opened.
+    pub whole: bool,
+    /// Where the part to give starts, as the last part's `more` said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more: Option<String>,
+}
+
+/// Output of [`calls::BROWSE`]: what a folder of a catalog holds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Contents {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<Track>,
+    /// There is more of it: what to ask for the next part with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more: Option<String>,
+}
+
+/// A folder of a catalog.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Folder {
+    /// What to `browse` for its contents; unique in the catalog.
+    pub id: String,
+    pub title: String,
+    /// What it holds, when it is given already.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contents: Option<Contents>,
 }
 
 /// How the player plays a track; the plug-in never handles audio.
@@ -348,8 +440,13 @@ pub struct Tags {
 #[allow(clippy::large_enum_variant)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Play {
-    /// The player opens the URL like any HTTP stream.
-    Http { url: String },
+    /// The player opens the URL like any HTTP stream, sending `headers`
+    /// (a token a server wants, say).
+    Http {
+        url: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+    },
     /// The player runs the manifest's `command` with these values and
     /// plays what it writes to standard output: interleaved stereo 32-bit
     /// float samples, little-endian, at `rate`. A `{start}` in the command
@@ -362,7 +459,7 @@ pub enum Play {
         rate: u32,
         seekable: bool,
         #[serde(default)]
-        tags: Tags,
+        tags: TrackMeta,
     },
 }
 
@@ -495,7 +592,7 @@ pub struct Stream {
     /// The file's tags and properties: `channels` and `sample_rate` as the
     /// file has them, `codec` as the player shows it.
     #[serde(default)]
-    pub tags: Tags,
+    pub tags: TrackMeta,
 }
 
 /// Input of [`host::INPUT`].
@@ -872,12 +969,26 @@ mod tests {
                 vars: BTreeMap::from([("url".to_string(), "https://a".to_string())]),
                 rate: 48000,
                 seekable: true,
-                tags: Tags::default()
+                tags: TrackMeta::default()
             }
         );
         let http: Play = serde_json::from_str(r#"{"kind":"http","url":"http://a/b"}"#).unwrap();
-        assert_eq!(http, Play::Http { url: "http://a/b".into() });
+        assert_eq!(http, Play::Http { url: "http://a/b".into(), headers: BTreeMap::new() });
         assert!(serde_json::from_str::<Play>(r#"{"kind":"http","url":"u","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn a_catalogs_contents_read_as_the_documented_json_and_a_track_as_a_library_line() {
+        let json = r#"{"folders":[{"id":"jazz","title":"Jazz","contents":{"tracks":[{"location":"radio:jazz/1","title":"Smooth 24/7","country":"US"}]}},{"id":"rock","title":"Rock"}],"more":"40"}"#;
+        let top: Contents = serde_json::from_str(json).unwrap();
+        let opened = top.folders[0].contents.as_ref().unwrap();
+        let station = &opened.tracks[0];
+        assert_eq!((station.location.as_str(), station.meta.title.as_deref()), ("radio:jazz/1", Some("Smooth 24/7")));
+        assert_eq!(station.meta.extra.get("country"), Some(&serde_json::Value::from("US")), "a key of its own is kept");
+        assert_eq!(top.folders[1].contents, None, "a folder to open later");
+        assert_eq!(serde_json::to_string(&top).unwrap(), json, "and written back the same");
+        let browse: Browse = serde_json::from_str(r#"{"node":"rock","more":"40"}"#).unwrap();
+        assert_eq!(browse, Browse { node: "rock".into(), whole: false, more: Some("40".into()) });
     }
 
     #[test]
