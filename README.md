@@ -49,7 +49,9 @@ Popamp loads a plug-in built for the same major version and a minor
 version no newer than its own. A patch release fixes the crate without
 changing the calls.
 
-Version 1.1 added `decoder` plug-ins, 1.2 `broadcast` plug-ins. Until Popamp 1.0 the API may still
+Version 1.1 added `decoder` plug-ins, 1.2 `broadcast` plug-ins. 2.0 (Popamp 1.6) gives a
+track one record, `TrackMeta`, the same as a line of Popamp's library, adds catalogs and
+lets a stream be opened with headers; plug-ins built for 1.x must be rebuilt. Until Popamp 1.0 the API may still
 change within a version; depend on `branch = "main"`, and your
 `Cargo.lock` pins the commit.
 
